@@ -133,3 +133,70 @@ def generate_810_edi(order, request, total):
     
     segments.extend([ctt, se, ge, iea])
     return "\n".join(segments)
+
+
+def generate_860_edi(order, request):
+    """Generate X12 860 Purchase Order Change Request"""
+    
+    change_date = request.effective_date.strftime("%Y%m%d")
+    
+    # ISA and GS headers
+    isa = f"ISA*00*    *00*    *08*SENDER    *ZZ*RECEIVER    *{change_date}*1200*U*00401*000000001*0*P*"
+    gs = f"GS*PC*SENDER*RECEIVER*{change_date}*1200*1*X*004010"
+    st = "ST*860*0001"
+    
+    # BCH - Beginning Segment for Change
+    bch = f"BCH*04*NE*{request.po_number}**{change_date}"
+    
+    # Change reason in REF
+    ref = f"REF*ZZ*{request.change_reason}"
+    
+    # POC segments for each line change
+    poc_segments = []
+    for lc in request.line_changes:
+        poc = f"POC*{lc.line_number}*{lc.field}*{lc.new_value}*{lc.old_value}"
+        poc_segments.append(poc)
+    
+    # Totals
+    ctt = f"CTT*{len(request.line_changes)}"
+    se = f"SE*{5 + len(poc_segments)}*0001"
+    ge = "GE*1*1"
+    iea = "IEA*1*000000001"
+    
+    # Combine all
+    parts = [isa, gs, st, bch, ref] + poc_segments + [ctt, se, ge, iea]
+    return "\n".join(parts)
+
+
+def generate_820_edi(order, request):
+    """Generate X12 820 Payment Order/Remittance Advice"""
+    
+    pay_date = request.payment_date.strftime("%Y%m%d")
+    
+    # ISA and GS headers
+    isa = f"ISA*00*    *00*    *08*SENDER    *ZZ*RECEIVER    *{pay_date}*1400*U*00401*000000001*0*P*"
+    gs = f"GS*RA*SENDER*RECEIVER*{pay_date}*1400*1*X*004010"
+    st = "ST*820*0001"
+    
+    # BPR - Financial Information
+    amount_cents = int(request.amount * 100)
+    bpr = f"BPR*C*{amount_cents}*C*{request.payment_method}*CTX*01*123456789*DA*987654321*{request.payment_method}"
+    
+    # REF - Reference
+    ref_inv = f"REF*IV*{request.invoice_number}"
+    ref_po = f"REF*PO*{request.po_number}"
+    
+    # DTM - Date
+    dtm = f"DTM*009*{pay_date}"
+    
+    # RMR - Remittance Detail
+    rmr = f"RMR*IV*{request.invoice_number}**{amount_cents}"
+    
+    # Totals
+    ctt = "CTT*1"
+    se = "SE*9*0001"
+    ge = "GE*1*1"
+    iea = "IEA*1*000000001"
+    
+    parts = [isa, gs, st, bpr, ref_inv, ref_po, dtm, rmr, ctt, se, ge, iea]
+    return "\n".join(parts)

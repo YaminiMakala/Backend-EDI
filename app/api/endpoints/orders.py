@@ -9,6 +9,8 @@ from app.models.acknowledgment import Acknowledgment
 from app.models.shipment import Shipment, ShipmentPallet, ShipmentItem
 from app.models.invoice import Invoice
 from app.models.partner import Partner
+from app.models.po_change import POChange
+from app.models.payment import Payment
 from app.schemas.order import (
     OrderResponse, OrderCreate, OrderUpdate,
     OrderLineCreate, OrderLineResponse,
@@ -228,8 +230,14 @@ def delete_order(
         inv_count = db.query(Invoice).filter(
             Invoice.po_number == po_number
         ).count()
+        change_count = db.query(POChange).filter(
+            POChange.po_number == po_number
+        ).count()
+        payment_count = db.query(Payment).filter(
+            Payment.po_number == po_number
+        ).count()
         
-        if ack_count > 0 or ship_count > 0 or inv_count > 0:
+        if ack_count > 0 or ship_count > 0 or inv_count > 0 or change_count > 0 or payment_count > 0:
             raise HTTPException(
                 status_code=400,
                 detail="Cannot delete order with linked documents. Use force=true to delete all."
@@ -252,7 +260,7 @@ def get_linked_documents(
 ):
     """
     Get all documents linked to this PO number
-    - Returns all 855, 856, 810 documents
+    - Returns all 855, 856, 860, 810, 820 documents
     - Shows document marriage via PO number
     - Optionally includes full EDI content
     """
@@ -276,6 +284,16 @@ def get_linked_documents(
     invoices = db.query(Invoice).filter(
         Invoice.po_number == po_number
     ).order_by(Invoice.created_at.desc()).all()
+    
+    # NEW: Get 860 change requests
+    po_changes = db.query(POChange).filter(
+        POChange.po_number == po_number
+    ).order_by(POChange.created_at.desc()).all()
+    
+    # NEW: Get 820 payments
+    payments = db.query(Payment).filter(
+        Payment.po_number == po_number
+    ).order_by(Payment.payment_date.desc()).all()
     
     # Get line items
     line_items = db.query(OrderLine).filter(
@@ -376,16 +394,49 @@ def get_linked_documents(
                 "edi_preview": i.raw_edi[:200] + "..." if i.raw_edi and len(i.raw_edi) > 200 and not include_edi else None
             } for i in invoices
         ],
+        # NEW: Add PO changes to response
+        "po_changes": [
+            {
+                "id": c.id,
+                "po_number": c.po_number,
+                "change_reason": c.change_reason,
+                "line_changes": c.line_changes,
+                "status": c.status,
+                "created_at": c.created_at.isoformat() if c.created_at else None,
+                "edi": c.raw_edi if include_edi else None,
+                "edi_preview": c.raw_edi[:200] + "..." if c.raw_edi and len(c.raw_edi) > 200 and not include_edi else None
+            } for c in po_changes
+        ],
+        # NEW: Add payments to response
+        "payments": [
+            {
+                "id": p.id,
+                "po_number": p.po_number,
+                "invoice_number": p.invoice_number,
+                "amount": float(p.amount),
+                "payment_date": p.payment_date.isoformat() if p.payment_date else None,
+                "payment_method": p.payment_method,
+                "reference": p.reference,
+                "status": p.status,
+                "created_at": p.created_at.isoformat() if p.created_at else None,
+                "edi": p.raw_edi if include_edi else None,
+                "edi_preview": p.raw_edi[:200] + "..." if p.raw_edi and len(p.raw_edi) > 200 and not include_edi else None
+            } for p in payments
+        ],
         "document_summary": {
             "has_855": len(acknowledgments) > 0,
             "has_856": len(shipments) > 0,
+            "has_860": len(po_changes) > 0,
             "has_810": len(invoices) > 0,
+            "has_820": len(payments) > 0,
             "855_count": len(acknowledgments),
             "856_count": len(shipments),
+            "860_count": len(po_changes),
             "810_count": len(invoices),
-            "total_documents": len(acknowledgments) + len(shipments) + len(invoices)
+            "820_count": len(payments),
+            "total_documents": len(acknowledgments) + len(shipments) + len(po_changes) + len(invoices) + len(payments)
         },
-        "timeline": generate_timeline(order, acknowledgments, shipments, invoices)
+        "timeline": generate_timeline(order, acknowledgments, shipments, po_changes, invoices, payments)
     }
     
     return response
@@ -393,8 +444,8 @@ def get_linked_documents(
 
 # ==================== HELPER FUNCTION ====================
 
-def generate_timeline(order, acknowledgments, shipments, invoices):
-    """Generate a chronological timeline of all events"""
+def generate_timeline(order, acknowledgments, shipments, po_changes, invoices, payments):
+    """Generate a chronological timeline of all events including 860 and 820"""
     timeline = []
     
     # Order creation
@@ -407,7 +458,7 @@ def generate_timeline(order, acknowledgments, shipments, invoices):
             "status": order.status
         })
     
-    # Acknowledgments
+    # Acknowledgments (855)
     for ack in acknowledgments:
         if ack.created_at:
             timeline.append({
@@ -422,7 +473,22 @@ def generate_timeline(order, acknowledgments, shipments, invoices):
                 }
             })
     
-    # Shipments
+    # PO Changes (860)
+    for change in po_changes:
+        if change.created_at:
+            timeline.append({
+                "date": change.created_at.isoformat(),
+                "type": "CHANGE_REQUEST",
+                "document": "860",
+                "description": f"PO Change: {change.change_reason}",
+                "status": change.status,
+                "details": {
+                    "reason": change.change_reason,
+                    "changes": change.line_changes
+                }
+            })
+    
+    # Shipments (856)
     for ship in shipments:
         if ship.shipped_date:
             timeline.append({
@@ -438,7 +504,7 @@ def generate_timeline(order, acknowledgments, shipments, invoices):
                 }
             })
     
-    # Invoices
+    # Invoices (810)
     for inv in invoices:
         if inv.created_at:
             timeline.append({
@@ -453,8 +519,23 @@ def generate_timeline(order, acknowledgments, shipments, invoices):
                 }
             })
     
-    # Sort by date
-    timeline.sort(key=lambda x: x["date"], reverse=True)
+    # Payments (820)
+    for payment in payments:
+        if payment.payment_date:
+            timeline.append({
+                "date": payment.payment_date.isoformat(),
+                "type": "PAYMENT",
+                "document": "820",
+                "description": f"Payment {payment.reference or ''} received",
+                "status": payment.status,
+                "details": {
+                    "amount": float(payment.amount),
+                    "method": payment.payment_method
+                }
+            })
+    
+    # Sort by date (oldest first for timeline)
+    timeline.sort(key=lambda x: x["date"])
     return timeline
 
 
@@ -547,4 +628,87 @@ def get_order_statistics(
             for status, count in status_counts
         ],
         "period_days": days
+    }
+
+
+# ==================== DATASET EXPORT FOR AI ====================
+
+@router.get("/{po_number}/dataset")
+def export_order_dataset(
+    po_number: str,
+    db: Session = Depends(deps.get_db)
+):
+    """Export complete order dataset for AI training/video intelligence"""
+    
+    order = db.query(Order).filter(Order.po_number == po_number).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Get all linked documents
+    acknowledgments = db.query(Acknowledgment).filter(Acknowledgment.po_number == po_number).all()
+    shipments = db.query(Shipment).filter(Shipment.po_number == po_number).all()
+    invoices = db.query(Invoice).filter(Invoice.po_number == po_number).all()
+    po_changes = db.query(POChange).filter(POChange.po_number == po_number).all()
+    payments = db.query(Payment).filter(Payment.po_number == po_number).all()
+    line_items = db.query(OrderLine).filter(OrderLine.order_id == order.id).all()
+    
+    # Calculate backorder status
+    backorder_items = []
+    for line in line_items:
+        total_shipped = sum(
+            item.quantity_shipped 
+            for shipment in shipments 
+            for item in shipment.items 
+            if item.sku == line.sku
+        )
+        backorder_items.append({
+            "sku": line.sku,
+            "ordered": line.quantity_ordered,
+            "shipped": total_shipped,
+            "backorder": line.quantity_ordered - total_shipped,
+            "unit_price": float(line.unit_price),
+            "uom": line.uom
+        })
+    
+    # Generate timeline
+    timeline = generate_timeline(order, acknowledgments, shipments, po_changes, invoices, payments)
+    
+    return {
+        "po_number": po_number,
+        "order": {
+            "id": order.id,
+            "po_number": order.po_number,
+            "customer_id": order.customer_id,
+            "order_date": order.order_date.isoformat(),
+            "total_amount": float(order.total_amount),
+            "status": order.status,
+            "industry": order.industry,
+            "created_at": order.created_at.isoformat()
+        },
+        "documents": {
+            "850": {
+                "raw_edi": None,  # You would need to store raw_edi on Order model
+                "line_items": [
+                    {
+                        "sku": li.sku,
+                        "quantity": li.quantity_ordered,
+                        "price": float(li.unit_price)
+                    } for li in line_items
+                ]
+            },
+            "855": [{"raw_edi": a.raw_edi, "data": a.__dict__} for a in acknowledgments],
+            "860": [{"raw_edi": c.raw_edi, "data": c.__dict__} for c in po_changes],
+            "856": [{"raw_edi": s.raw_edi, "data": s.__dict__} for s in shipments],
+            "810": [{"raw_edi": i.raw_edi, "data": i.__dict__} for i in invoices],
+            "820": [{"raw_edi": p.raw_edi, "data": p.__dict__} for p in payments],
+        },
+        "backorder_status": backorder_items,
+        "fulfillment_summary": {
+            "total_ordered": sum(li.quantity_ordered for li in line_items),
+            "total_shipped": sum(b["shipped"] for b in backorder_items),
+            "completion_percentage": round(
+                (sum(b["shipped"] for b in backorder_items) / sum(b["ordered"] for b in backorder_items)) * 100, 2
+            ) if backorder_items else 0
+        },
+        "timeline": timeline
     }
